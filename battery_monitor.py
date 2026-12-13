@@ -22,6 +22,13 @@ try:
 except ImportError:
     ctypes = None
 
+try:
+    import pystray
+    from PIL import Image as _PILImage
+except Exception:
+    pystray = None
+    _PILImage = None
+
 import hid
 
 REFRESH_SEC = 5
@@ -773,6 +780,7 @@ class App(tk.Tk):
         self._warned = {}
         self._last_pct = {}
         self._toasts = []
+        self._tray = None
         self._style()
         try:
             self.iconbitmap(ICON_PATH)
@@ -780,6 +788,9 @@ class App(tk.Tk):
             pass
         self._build()
         self._dark_titlebar()
+        self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+        self.bind("<Unmap>", self._on_unmap)
+        self._init_tray()
         self._mouse = MouseBattery(self._set_mouse)
         self._mouse.start()
         self._gamepad = GamepadBattery(self._set_gamepad)
@@ -793,6 +804,66 @@ class App(tk.Tk):
         self.update_idletasks()
         self._check_presence()
         self.after(REFRESH_SEC * 1000, self._tick)
+
+    # -- трей -----------------------------------------------------------
+    def _init_tray(self):
+        if pystray is None or _PILImage is None:
+            self._tray = None
+            return
+        try:
+            image = _PILImage.open(ICON_PATH).convert("RGBA")
+        except Exception:
+            image = _PILImage.new("RGBA", (64, 64), (12, 16, 12, 255))
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть", self._tray_restore, default=True),
+            pystray.MenuItem("Выход", self._tray_quit),
+        )
+        tray = pystray.Icon("battery_monitor", image,
+                            "Заряд периферии", menu)
+        self._tray = tray
+        threading.Thread(target=tray.run, daemon=True).start()
+
+    def _tray_restore(self, icon=None, item=None):
+        self.after(0, self._restore)
+
+    def _tray_quit(self, icon=None, item=None):
+        self.after(0, self._quit)
+
+    def _restore(self):
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _hide_to_tray(self):
+        if self._tray is None:
+            self.iconify()
+        else:
+            self.withdraw()
+
+    def _on_unmap(self, event):
+        if event.widget is not self:
+            return
+        if self._tray is not None and self.state() == "iconic":
+            self.after(0, self._hide_to_tray)
+
+    def _quit(self):
+        tray = self._tray
+        self._tray = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        for win in list(self._toasts):
+            self._close_toast(win)
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
     def _dark_titlebar(self):
         """Чёрно-зелёная рамка окна через DWM (Win10 20H1+)."""
