@@ -752,6 +752,11 @@ BG = "#0c100c"          # почти чёрный, чуть светлее
 GREEN = "#39ff6a"       # неоновый зелёный
 GREEN_DIM = "#1f9e46"
 TEXT = "#baf7c4"        # бледно-зелёный текст
+AMBER = "#ffb347"
+RED = "#ff5555"
+
+LOW_LEVELS = (15, 10)   # пороги предупреждений
+TOAST_MS = 4000         # сколько висит плашка
 
 
 class App(tk.Tk):
@@ -763,6 +768,11 @@ class App(tk.Tk):
         self.rows = {}
         self.row_frames = {}
         self._icons = {}
+        self._names = {}
+        self._kinds = {}
+        self._warned = {}
+        self._last_pct = {}
+        self._toasts = []
         self._style()
         try:
             self.iconbitmap(ICON_PATH)
@@ -854,6 +864,8 @@ class App(tk.Tk):
         else:
             ttk.Label(row, text=icon_text,
                       font=("Segoe UI Emoji", 14)).pack(side="left", padx=(0, 10))
+        self._names[key] = name
+        self._kinds[key] = icon_kind
         if len(name) > 22:
             name = name[:21] + "…"
         ttk.Label(row, text=name, width=22, anchor="w",
@@ -907,6 +919,125 @@ class App(tk.Tk):
             lbl.configure(foreground=color)
         except tk.TclError:
             pass
+        self._check_low(key, pct)
+
+    def _check_low(self, key, pct):
+        """Плашка в правом нижнем углу при переходе через 15% и 10%."""
+        last = self._last_pct.get(key)
+        self._last_pct[key] = pct
+        warned = self._warned.setdefault(key, set())
+        if pct > 20:
+            warned.clear()
+
+        if last is None:
+            if pct <= 10:
+                warned.update((10, 15))
+                self._notify_low(key, pct, 10)
+            elif pct <= 15:
+                warned.add(15)
+                self._notify_low(key, pct, 15)
+            return
+
+        for level in sorted(LOW_LEVELS):
+            if last > level >= pct:
+                if level not in warned:
+                    warned.update(x for x in LOW_LEVELS if x >= level)
+                    self._notify_low(key, pct, level)
+                break
+
+    def _notify_low(self, key, pct, level):
+        if threading.current_thread() is threading.main_thread():
+            self._show_toast(key, pct, level)
+        else:
+            self.after(0, self._show_toast, key, pct, level)
+
+    def _show_toast(self, key, pct, level):
+        if key not in self._names:
+            return
+        name = self._names[key]
+        if len(name) > 28:
+            name = name[:27] + "…"
+        accent = RED if level <= 10 else AMBER
+        photo = self._icon(self._kinds.get(key, "bat"))
+
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+            win.attributes("-alpha", 0.97)
+        except tk.TclError:
+            pass
+        win.configure(bg=accent)
+
+        box = tk.Frame(win, bg=BG)
+        box.pack(padx=1, pady=1)
+        row = tk.Frame(box, bg=BG)
+        row.pack(padx=12, pady=10)
+
+        if photo is not None:
+            tk.Label(row, image=photo, bg=BG).pack(side="left", padx=(0, 10))
+        text = tk.Frame(row, bg=BG)
+        text.pack(side="left")
+        tk.Label(text, text=name, bg=BG, fg=TEXT, anchor="w",
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        caption = "критический заряд" if level <= 10 else "низкий заряд"
+        tk.Label(text, text="%s · %d%%" % (caption, pct), bg=BG, fg=accent,
+                 anchor="w", font=("Segoe UI", 9)).pack(anchor="w")
+        close = tk.Label(row, text="✕", bg=BG, fg=GREEN_DIM,
+                         font=("Segoe UI", 9))
+        close.pack(side="right", padx=(12, 0))
+        close.bind("<Button-1>", lambda e: self._close_toast(win))
+        win.bind("<Button-1>", lambda e: self._close_toast(win))
+
+        self._toasts.append(win)
+        win.update_idletasks()
+        self._place_toasts()
+        win.deiconify()
+        win.after(TOAST_MS, lambda: self._close_toast(win))
+
+    def _place_toasts(self):
+        left, top, right, bottom = self._workarea()
+        margin, gap = 18, 10
+        y = bottom - margin
+        for win in reversed(self._toasts):
+            try:
+                if not win.winfo_exists():
+                    continue
+                win.update_idletasks()
+                w = win.winfo_reqwidth()
+                h = win.winfo_reqheight()
+                y -= h
+                win.geometry("+%d+%d" % (right - margin - w, y))
+                y -= gap
+            except tk.TclError:
+                continue
+
+    def _close_toast(self, win):
+        try:
+            if win in self._toasts:
+                self._toasts.remove(win)
+            win.destroy()
+        except tk.TclError:
+            pass
+        self._place_toasts()
+
+    def _workarea(self):
+        """Рабочая область экрана без панели задач."""
+        if ctypes:
+            try:
+                class _R(ctypes.Structure):
+                    _fields_ = [("left", ctypes.c_long),
+                                ("top", ctypes.c_long),
+                                ("right", ctypes.c_long),
+                                ("bottom", ctypes.c_long)]
+                r = _R()
+                if ctypes.windll.user32.SystemParametersInfoW(
+                        0x0030, 0, ctypes.byref(r), 0):
+                    return r.left, r.top, r.right, r.bottom
+            except Exception:
+                pass
+        return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
 
     def _set_mouse(self, pct):
         self._set("ms", pct)
