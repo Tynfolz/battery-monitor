@@ -1,0 +1,624 @@
+# -*- coding: utf-8 -*-
+"""
+Battery Monitor — заряд периферии в одном окне.
+  ⌨ VALOR APEX75PRO  — команда 0x4A по 2.4G (FF02, report 0x13), процент 0..100
+  🖱 Attack Shark X11 — HID-репорт 0x03, байт[4] = процент
+  🎮 DualShock 4 — BT-отчёт 0x11, байт[32] младший ниббл = 0..11
+  🎧 Barracuda X 2.4 — протокол донгла (YS-Tech), регистр 0x21 = процент
+Обновление каждые 5 секунд.
+"""
+import binascii
+import os
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+try:
+    import ctypes
+except ImportError:
+    ctypes = None
+
+import hid
+
+REFRESH_SEC = 5
+# при сборке PyInstaller ресурсы распаковываются во временную папку _MEIPASS
+_BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+ICON_PATH = os.path.join(_BASE, "battery_monitor.ico")
+ICON_DIR = os.path.join(_BASE, "icons")
+
+
+def find(pred):
+    for d in hid.enumerate():
+        if pred(d):
+            return d
+    return None
+
+
+# ---------------------------------------------------------------- keyboard
+# VALOR APEX75PRO / AULA F99 Pro на донгле 3554:FA09:
+#   заряд = команда 0x4A по 2.4G-каналу (FF02, report 0x13, 20 байт)
+#   ответ: [процент, флаг]  (флаг & 0x10 = провод, иначе батарея)
+_KB_VID, _KB_PID = 0x3554, 0xFA09
+_KB_WLEN = 20
+
+
+def _kb_packet(cmd, op, data, total, index):
+    p = bytearray(_KB_WLEN)
+    p[0] = 0x13
+    p[1] = cmd
+    p[2] = total
+    p[3] = index
+    p[4] = (op << 4) | len(data)
+    p[5:5 + len(data)] = data
+    p[19] = sum(p[:19]) & 0xFF
+    return bytes(p)
+
+
+def read_keyboard_battery():
+    d = find(lambda x: x["vendor_id"] == _KB_VID
+                       and x["product_id"] == _KB_PID
+                       and x["usage_page"] == 0xFF02)
+    if not d:
+        return None
+    dev = None
+    chunks, total = {}, 0
+    try:
+        dev = hid.device()
+        dev.open_path(d["path"])
+        while dev.read(_KB_WLEN, 30):   # сливаем накопившиеся отчёты
+            pass
+        dev.write(_kb_packet(0x4A, 0, b"", 1, 0))
+        deadline = time.monotonic() + 1.8
+        while time.monotonic() < deadline:
+            r = dev.read(_KB_WLEN, 300)
+            if not r or len(r) < _KB_WLEN or r[0] != 0x13:
+                continue
+            if (r[1] & 0x7F) != (0x4A & 0x7F) or r[19] != (sum(r[:19]) & 0xFF):
+                continue
+            if r[1] & 0x80:
+                return None
+            total = r[2] or total
+            chunks[r[3]] = bytes(r[5:5 + (r[4] & 0x0F)])
+            if total and len(chunks) == total:
+                break
+    except Exception:
+        return None
+    finally:
+        if dev is not None:
+            try:
+                dev.close()
+            except Exception:
+                pass
+    if not chunks:
+        return None
+    data = b"".join(chunks[i] for i in sorted(chunks))
+    if len(data) < 1 or not 0 <= data[0] <= 100:
+        return None
+    return data[0]
+
+
+# ---------------------------------------------------------------- mouse
+class MouseBattery(threading.Thread):
+    """Слушает 000a-коллекцию мыши; репорт 0x03 байт[4] = заряд."""
+
+    def __init__(self, callback):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self.value = None
+        self.last_seen = 0.0
+
+    def run(self):
+        while True:
+            d = find(lambda x: x["vendor_id"] == 0x1D57
+                     and x["product_id"] == 0xFA60
+                     and x["usage_page"] == 0x000A)
+            dev = None
+            if d:
+                try:
+                    dev = hid.device()
+                    dev.open_path(d["path"])
+                    dev.set_nonblocking(True)
+                except Exception:
+                    dev = None
+            if dev is None:
+                time.sleep(2)
+                continue
+            while True:
+                try:
+                    r = dev.read(128, 200)
+                    if r:
+                        b = bytes(r)
+                        if len(b) >= 5 and b[0] == 0x03:
+                            self.value = b[4]
+                            self.last_seen = time.time()
+                            self.callback(self.value)
+                except Exception:
+                    break  # устройство отвалилось — ждём нового
+                time.sleep(0.2)
+
+
+# ---------------------------------------------------------------- gamepad
+class GamepadBattery(threading.Thread):
+    """DS4 по Bluetooth.
+
+    Полные отчёты 0x11 включаются так же, как в DS4Windows: прочитать
+    калибровку (feature 0x05) и послать output-пакет 0x11 с CRC32.
+    Заряд в отчёте 0x11: байт[32], младший ниббл = уровень 0..11.
+    Процент как в Steam: lvl*10+5, уровни 10 и 11 = 100%.
+    """
+
+    ENABLE_SECS = 2.5     # сколько держим output-поток при включении
+    KICK_EVERY = 20.0     # пауза между попытками, если 0x11 не пошли
+    IDLE_TIMEOUT = 2.0    # столько ждём 0x11 после калибровки
+    POLL = 0.004          # 250 Гц, как у DS4Windows
+
+    def __init__(self, callback):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self.value = None
+        self.last_seen = 0.0
+        self._last_cb = 0.0
+        self._packets = None
+
+    # -- служебное --------------------------------------------------
+    @staticmethod
+    def _packet(flags, color=(0, 0, 255)):
+        """BT output 0x11 (78 байт) + CRC32 по первым 74."""
+        pkt = bytearray(78)
+        pkt[0] = 0x11
+        pkt[1] = 0xC0
+        pkt[3] = flags          # 0x01 rumble, 0x02 LED, 0x04 flash
+        pkt[4] = 0x04
+        pkt[8], pkt[9], pkt[10] = color
+        crc = binascii.crc32(b"\xa2" + bytes(pkt[:74])) & 0xFFFFFFFF
+        pkt[74:78] = crc.to_bytes(4, "little")
+        return bytes(pkt)
+
+    def _get_packets(self):
+        if self._packets is None:
+            # сначала без LED (подсветку не трогаем), потом с ней
+            self._packets = (self._packet(0x01), self._packet(0x07))
+        return self._packets
+
+    @staticmethod
+    def _find():
+        return find(lambda x: x["vendor_id"] == 0x054C
+                    and x["product_id"] == 0x09CC
+                    and x["usage_page"] == 0x0001)
+
+    def _writer(self, dev, pkt, stop):
+        while not stop.is_set():
+            try:
+                dev.write(pkt)
+            except Exception:
+                return
+            time.sleep(self.POLL)
+
+    def _set_level(self, lvl):
+        pct = 100 if lvl >= 10 else min(100, lvl * 10 + 5)
+        changed = pct != self.value
+        self.value = pct
+        self.last_seen = time.time()
+        if changed or time.time() - self._last_cb > 5:
+            self._last_cb = time.time()
+            self.callback(pct)
+
+    # -- основной цикл ----------------------------------------------
+    def run(self):
+        while True:
+            d = self._find()
+            if not d:
+                time.sleep(1)
+                continue
+            dev = None
+            try:
+                dev = hid.device()
+                dev.open_path(d["path"])
+                dev.set_nonblocking(True)
+            except Exception:
+                dev = None
+            if dev is not None:
+                try:
+                    self._serve(dev)
+                except Exception:
+                    pass  # отвалился — ждём нового подключения
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            time.sleep(1)
+
+    def _serve(self, dev):
+        # Без чтения калибровки DS4 не шлёт полные отчёты 0x11
+        try:
+            dev.get_feature_report(0x05, 64)
+        except Exception:
+            pass
+
+        packets = self._get_packets()
+        last_11 = 0.0
+        last_kick = -1e9
+        kick_at = 0.0
+        stop = None
+        attempt = 0
+        next_presence = 0.0
+
+        while True:
+            now = time.time()
+            if now >= next_presence:
+                next_presence = now + 2.0
+                if self._find() is None:
+                    return
+
+            if stop is not None and now - kick_at > self.ENABLE_SECS:
+                stop.set()
+                stop = None
+
+            if (stop is None and now - last_11 > self.IDLE_TIMEOUT
+                    and now - last_kick > self.KICK_EVERY):
+                last_kick = now
+                kick_at = now
+                stop = threading.Event()
+                threading.Thread(
+                    target=self._writer,
+                    args=(dev, packets[attempt % len(packets)], stop),
+                    daemon=True).start()
+                attempt += 1
+
+            r = dev.read(600)
+            if r and len(r) > 34:
+                b = bytes(r)
+                if b[0] == 0x11:
+                    last_11 = now
+                    self._set_level(b[32] & 0x0F)
+            else:
+                time.sleep(0.003)
+
+
+# ---------------------------------------------------------------- headset
+# ---------------------------------------------------------------- наушники
+# Razer Barracuda X 2.4 (1532:0550, мост YS-Tech):
+#   команда Airoha "50 41 …" → ответ "50 49 …"
+#   в кадре: [0]=50 [1]=49, длина payload в [8..9] LE, payload начинается с [10]
+#   заряд: семейство 0x08, регистр 0x21 → 0..100 в первом байте значения
+#   перед чтением донгл переводится в remote-режим (0x0E:0xE1=1), после — обратно.
+
+_HS_VID, _HS_PID = 0x1532, 0x0550
+_HS_REPORT = 0x02
+_HS_LEN = 64
+
+
+def _crc16_xmodem(data):
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else (crc << 1)
+            crc &= 0xFFFF
+    return crc
+
+
+class _HsFrames:
+    """Склеивает кадры 50 49 из кусков потока (кадр может быть разрезан между отчётами)."""
+
+    def __init__(self):
+        self.buf = b""
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        while True:
+            start = self.buf.find(b"\x50\x49")
+            if start < 0:
+                self.buf = self.buf[-1:] if self.buf.endswith(b"\x50") else b""
+                return out
+            self.buf = self.buf[start:]
+            if len(self.buf) < 10:
+                return out
+            end = 10 + (self.buf[8] | self.buf[9] << 8)
+            if len(self.buf) < end:
+                return out
+            out.append(self.buf[:end])
+            self.buf = self.buf[end:]
+
+
+class _HsDongle:
+    """Одно соединение с донглом: отправка команд и разбор ответов."""
+
+    def __init__(self, path):
+        self.frames = _HsFrames()
+        self.hid = hid.device()
+        self.hid.open_path(path)
+        self.seq = 0
+
+    def close(self):
+        try:
+            self.hid.close()
+        except Exception:
+            pass
+
+    def _frames(self, timeout_ms):
+        r = self.hid.read(_HS_LEN, max(1, int(timeout_ms)))
+        if not r or r[0] != _HS_REPORT:
+            return []
+        return self.frames.feed(bytes(r[2:2 + r[1]]))
+
+    def _send_command(self, payload):
+        frame = bytearray(_HS_LEN)
+        frame[0:3] = (_HS_REPORT, 0x80, len(payload))
+        frame[5:5 + len(payload)] = payload
+        crc = _crc16_xmodem(frame)  # crc считается при нулевых байтах 3-4
+        frame[3], frame[4] = crc & 0xFF, crc >> 8
+        for attempt in range(5):
+            if attempt:
+                time.sleep(0.05)
+            self.hid.write(bytes(frame))
+            status = self.hid.get_input_report(_HS_REPORT, _HS_LEN)
+            if len(status) < 2 or status[1] not in (ord("O"), ord("F")):
+                return False
+            if status[1] == ord("O"):
+                return True
+        return False
+
+    def _send(self, group, body, matches, timeout=1.5):
+        self.seq = self.seq % 127 + 1
+        seq = self.seq
+        if not self._send_command(bytes([0x50, 0x41, group, seq, *body])):
+            return None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for f in self._frames((deadline - time.monotonic()) * 1000):
+                if len(f) >= 12 and matches(f, seq):
+                    return f
+        return None
+
+    def _remote_mode(self, on):
+        return self._send(0x0E, [0x02, 0xE1, int(on)],
+                          lambda f, seq: f[10] == 0x0E and f[11] == 0x80 | seq)
+
+    def battery(self):
+        """(процент, в_зарядке) или None, если наушники молчат."""
+        r = self._remote_mode(True)
+        if r is None or r[12] != 0:
+            return None
+        try:
+            pct = self._send(0x08, [0x03, 0x21, 0x00, 0x00],
+                             lambda f, seq: f[2] == 0x08 and f[10] == 0x21 and f[11] == 0x01)
+            cable = self._send(0x08, [0x03, 0x2A, 0x00, 0x00],
+                               lambda f, seq: f[2] == 0x08 and f[10] == 0x2A and f[11] == 0x01)
+        finally:
+            self._remote_mode(False)
+        if pct is None or len(pct) < 14 or pct[12] < 1 or pct[13] > 100:
+            return None
+        charging = cable is not None and len(cable) > 13 and cable[13] == 0x01
+        return pct[13], charging
+
+
+class HeadsetListener(threading.Thread):
+    """Раз в POLL секунд читает реальный заряд наушников по протоколу донгла."""
+
+    POLL = 30.0
+    RETRY = 5.0
+
+    def __init__(self, callback):
+        super().__init__(daemon=True)
+        self.callback = callback
+
+    @staticmethod
+    def _path():
+        return next((d["path"] for d in hid.enumerate()
+                     if d["vendor_id"] == _HS_VID
+                     and d["product_id"] == _HS_PID
+                     and d["usage_page"] == 0xFF00), None)
+
+    def run(self):
+        while True:
+            path = self._path()
+            if path is None:
+                time.sleep(self.RETRY)
+                continue
+            dev = None
+            try:
+                dev = _HsDongle(path)
+                res = dev.battery()
+            except Exception:
+                res = None
+            finally:
+                if dev is not None:
+                    dev.close()
+            if res is None:
+                time.sleep(self.RETRY)
+            else:
+                pct, charging = res
+                self.callback(pct, "в зарядке" if charging else "от батареи")
+                time.sleep(self.POLL)
+
+
+# ---------------------------------------------------------------- GUI
+# как понять, что устройство ещё подключено (для скрытия строк)
+PRESENT = {
+    "kb": lambda x: x["vendor_id"] == 0x3554
+                    and x["usage_page"] == 0xFF04,
+    "ms": lambda x: x["vendor_id"] == 0x1D57
+                    and x["product_id"] == 0xFA60
+                    and x["usage_page"] == 0x000A,
+    "gp": lambda x: x["vendor_id"] == 0x054C
+                    and x["product_id"] == 0x09CC,
+    "hs": lambda x: x["vendor_id"] == 0x1532
+                    and x["product_id"] == 0x0550,
+}
+
+BG = "#0c100c"          # почти чёрный, чуть светлее
+GREEN = "#39ff6a"       # неоновый зелёный
+GREEN_DIM = "#1f9e46"
+TEXT = "#baf7c4"        # бледно-зелёный текст
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Заряд периферии")
+        self.resizable(False, False)
+        self.configure(bg=BG)
+        self.rows = {}
+        self.row_frames = {}
+        self._icons = {}
+        self._style()
+        try:
+            self.iconbitmap(ICON_PATH)
+        except Exception:
+            pass
+        self._build()
+        self._dark_titlebar()
+        self._mouse = MouseBattery(self._set_mouse)
+        self._mouse.start()
+        self._gamepad = GamepadBattery(self._set_gamepad)
+        self._gamepad.start()
+        self._headset = HeadsetListener(self._set_headset)
+        self._headset.start()
+        self._poll_keyboard()
+        self.update_idletasks()
+        self._check_presence()
+        self.after(REFRESH_SEC * 1000, self._tick)
+
+    def _dark_titlebar(self):
+        """Чёрно-зелёная рамка окна через DWM (Win10 20H1+)."""
+        if not ctypes:
+            return
+        try:
+            self.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            if not hwnd:
+                return
+            color = ctypes.c_int(0x000C100C)  # COLORREF = 0x00BBGGRR
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
+        except Exception:
+            pass
+
+    def _style(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", background=BG, foreground=TEXT,
+                     bordercolor=GREEN_DIM, lightcolor=BG, darkcolor=BG,
+                     focuscolor=GREEN)
+        st.configure("TFrame", background=BG)
+        st.configure("TLabel", background=BG, foreground=TEXT)
+        st.configure("Hdr.TLabel", background=BG, foreground=GREEN,
+                     font=("Segoe UI", 13, "bold"))
+        st.configure("Pct.TLabel", background=BG, foreground=GREEN)
+        st.configure("Green.Horizontal.TProgressbar",
+                     troughcolor="#151b15", background=GREEN,
+                     bordercolor=GREEN_DIM, lightcolor=GREEN,
+                     darkcolor=GREEN, borderwidth=1)
+
+    def _build(self):
+        header = ttk.Label(self, text="🔋 Заряд устройств",
+                           style="Hdr.TLabel")
+        header.pack(anchor="w", padx=14, pady=(12, 6))
+        for key, icon, name in (
+                ("kb", "⌨", "VALOR APEX75PRO"),
+                ("ms", "🖱", "Attack Shark X11"),
+                ("gp", "🎮", "Wireless Controller"),
+                ("hs", "🎧", "Razer Barracuda X 2.4")):
+            row = ttk.Frame(self)
+            row.pack(fill="x", padx=14, pady=3)
+            photo = self._icons.get(key)
+            if photo is None:
+                try:
+                    photo = tk.PhotoImage(file=os.path.join(ICON_DIR, key + ".png"))
+                except Exception:
+                    photo = None
+                self._icons[key] = photo
+            if photo is not None:
+                ttk.Label(row, image=photo).pack(side="left", padx=(0, 10))
+            else:
+                ttk.Label(row, text=icon,
+                          font=("Segoe UI Emoji", 14)).pack(side="left", padx=(0, 10))
+            ttk.Label(row, text=name, width=22, anchor="w",
+                      font=("Segoe UI", 10)).pack(side="left")
+            bar = ttk.Progressbar(row, length=124, maximum=100,
+                                  style="Green.Horizontal.TProgressbar")
+            bar.pack(side="left", padx=6)
+            lbl = ttk.Label(row, text="…", width=7, anchor="w",
+                            style="Pct.TLabel", font=("Segoe UI", 11, "bold"))
+            lbl.pack(side="left")
+            self.rows[key] = (bar, lbl)
+            self.row_frames[key] = row
+
+        self._spacer = ttk.Frame(self, height=10)
+        self._spacer.pack(fill="x")
+
+    def _set(self, key, pct):
+        bar, lbl = self.rows[key]
+        if pct is None:
+            lbl.config(text="нет связи")
+            bar["value"] = 0
+            return
+        pct = max(0, min(100, pct))
+        bar["value"] = pct
+        lbl.config(text="%d%%" % pct)
+        color = GREEN if pct > 30 else ("#ffb347" if pct > 15 else "#ff5555")
+        try:
+            lbl.configure(foreground=color)
+        except tk.TclError:
+            pass
+
+    def _set_mouse(self, pct):
+        self._set("ms", pct)
+
+    def _set_gamepad(self, pct):
+        self._set("gp", pct)
+
+    def _set_headset(self, pct, raw):
+        self._set("hs", pct)
+
+    def _poll_keyboard(self):
+        def job():
+            pct = read_keyboard_battery()
+            if pct is not None:
+                self._set("kb", pct)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _check_presence(self):
+        """Строка устройства исчезает, когда его отключили."""
+        devs = hid.enumerate()
+        keys = list(PRESENT)
+        for i, key in enumerate(keys):
+            frame = self.row_frames[key]
+            present = any(PRESENT[key](x) for x in devs)
+            mapped = frame.winfo_ismapped()
+            if present and not mapped:
+                nxt = next((self.row_frames[k] for k in keys[i + 1:]
+                            if self.row_frames[k].winfo_ismapped()), self._spacer)
+                frame.pack(fill="x", padx=14, pady=3, before=nxt)
+            elif not present and mapped:
+                frame.pack_forget()
+
+    def _tick(self):
+        self._poll_keyboard()
+        self._check_presence()
+        # мышь: если молчит >60 сек — помечаем
+        now = time.time()
+        if self._mouse.last_seen and now - self._mouse.last_seen > 60:
+            self._set("ms", self._mouse.value)
+            self.rows["ms"][1].config(text="💤 спит")
+        # геймпад молчит, пока его не трогают
+        if self._gamepad.last_seen and now - self._gamepad.last_seen > 120:
+            self._set("gp", self._gamepad.value)
+            self.rows["gp"][1].config(text="💤 спит")
+        self.after(REFRESH_SEC * 1000, self._tick)
+
+
+def main():
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
