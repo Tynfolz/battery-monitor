@@ -5,6 +5,8 @@ Battery Monitor — заряд периферии в одном окне.
   🖱 Attack Shark X11 — HID-репорт 0x03, байт[4] = процент
   🎮 DualShock 4 — BT-отчёт 0x11, байт[32] младший ниббл = 0..11
   🎧 Barracuda X 2.4 — протокол донгла (YS-Tech), регистр 0x21 = процент
+  🔋 остальные — универсально: HID Battery Strength (usage 0x06:0x20),
+     автообнаружение по report descriptor, входные или feature-отчёты
 Обновление каждые 5 секунд.
 """
 import binascii
@@ -436,11 +438,307 @@ class HeadsetListener(threading.Thread):
                 time.sleep(self.POLL)
 
 
+# ---------------------------------------------------------------- generic HID
+# Универсальный режим: если устройство отдаёт заряд стандартным полем HID
+# (Generic Device Controls → Battery Strength, Usage Page 0x06 / Usage 0x20),
+# приложение найдёт его само — без записи модели в код.
+_BATT_USAGES = {
+    (0x06, 0x20),   # Battery Strength
+    (0x85, 0x65),   # Battery System → Absolute State of Charge
+    (0x85, 0x66),   # Battery System → Relative State of Charge
+}
+
+# устройства, у которых заряд читается своим протоколом — их не трогаем
+_KNOWN_IDS = {
+    (0x3554, 0xFA09),   # клавиатура
+    (0x1D57, 0xFA60),   # мышь
+    (0x054C, 0x09CC),   # DualShock 4
+    (0x1532, 0x0550),   # наушники
+}
+
+
+def _parse_descriptor(desc):
+    """Разбирает HID report descriptor.
+
+    Возвращает (fields, lengths):
+      fields  — поля вводов/feature-отчётов с битовым смещением и usage;
+      lengths — размер отчёта в байтах: {(report_id, kind): bytes}.
+    """
+    page = rid = rsize = rcount = 0
+    lmin = lmax = 0
+    usages = []
+    umin = umax = None
+    stack = []
+    offs = {}
+    lengths = {}
+    fields = []
+    i, n = 0, len(desc)
+
+    while i < n:
+        p = desc[i]
+        if p == 0xFE:                      # long item — пропускаем
+            if i + 2 >= n:
+                break
+            i += 3 + desc[i + 1]
+            continue
+        size = (0, 1, 2, 4)[p & 3]
+        typ = (p >> 2) & 3
+        tag = p >> 4
+        raw = bytes(desc[i + 1:i + 1 + size])
+        val = int.from_bytes(raw, "little")
+        i += 1 + size
+
+        if typ == 1:                       # global
+            if tag == 0x0:
+                page = val
+            elif tag == 0x1:
+                lmin = int.from_bytes(raw, "little", signed=True)
+            elif tag == 0x2:
+                lmax = int.from_bytes(raw, "little", signed=True)
+            elif tag == 0x7:
+                rsize = val
+            elif tag == 0x8:
+                rid = val
+            elif tag == 0x9:
+                rcount = val
+            elif tag == 0xA:
+                stack.append((page, rid, rsize, rcount, lmin, lmax))
+            elif tag == 0xB and stack:
+                page, rid, rsize, rcount, lmin, lmax = stack.pop()
+            continue
+
+        if typ == 2:                       # local
+            if tag == 0x0:
+                if size == 4:
+                    usages.append((val >> 16, val & 0xFFFF))
+                else:
+                    usages.append((page, val))
+            elif tag == 0x1:
+                umin = val
+            elif tag == 0x2:
+                umax = val
+            continue
+
+        # main: input / output / feature / collection
+        kind = {0x8: "in", 0x9: "out", 0xB: "feat"}.get(tag)
+        if kind:
+            key = (rid, kind)
+            start = offs.get(key, 0)
+            constant = bool(val & 0x01)
+            variable = bool(val & 0x02)
+            for k in range(rcount):
+                if constant or not variable:
+                    continue               # константы и массивы нам не нужны
+                if len(usages) > 1:
+                    u = usages[k] if k < len(usages) else usages[-1]
+                elif usages:
+                    u = usages[0]
+                elif umin is not None:
+                    u = (page, umin + k)
+                else:
+                    u = (page, 0)
+                fields.append({
+                    "kind": kind, "rid": rid,
+                    "off": start + k * rsize, "size": rsize,
+                    "usage": u, "lmin": lmin, "lmax": lmax,
+                })
+            end = start + rcount * rsize
+            offs[key] = end
+            lengths[key] = max(lengths.get(key, 0), (end + 7) // 8)
+
+        # локальные элементы действуют только до следующего main item
+        usages = []
+        umin = umax = None
+
+    return fields, lengths
+
+
+def _battery_fields(fields):
+    return [f for f in fields if f["usage"] in _BATT_USAGES]
+
+
+def _field_value(buf, f):
+    """Выдёргивает значение поля из отчёта (с учётом report id и битов)."""
+    buf = bytes(buf)
+    if f["rid"]:
+        if not buf or buf[0] != f["rid"]:
+            return None
+        buf = buf[1:]
+    off = f["off"]
+    byte = off // 8
+    shift = off % 8
+    need = byte + (shift + f["size"] + 7) // 8
+    if len(buf) < need:
+        return None
+    chunk = int.from_bytes(buf[byte:need], "little")
+    return (chunk >> shift) & ((1 << f["size"]) - 1)
+
+
+def _field_percent(f, raw):
+    lo, hi = f["lmin"], f["lmax"]
+    if hi > lo and lo <= raw <= hi:
+        pct = (raw - lo) * 100.0 / (hi - lo)
+        return max(0, min(100, int(round(pct))))
+    if 0 <= raw <= 100:
+        return raw
+    if hi <= lo and 0 <= raw <= 255:
+        return max(0, min(100, int(round(raw * 100.0 / 255.0))))
+    return None
+
+
+class GenericBattery(threading.Thread):
+    """Ищет любые HID-устройства со стандартным полем заряда.
+
+    По умолчанию HID-устройства не обязаны отдавать заряд, но те, что отдают,
+    почти всегда используют Battery Strength (0x06/0x20) — либо во входном,
+    либо в feature-отчёте. Такие устройства добавляются в окно автоматически.
+    """
+
+    SCAN = 5.0          # период поиска/опроса
+    READ_WINDOW = 0.35  # сколько слушаем входные отчёты за один заход
+
+    def __init__(self, on_found, on_lost, on_value):
+        super().__init__(daemon=True)
+        self.on_found = on_found
+        self.on_lost = on_lost
+        self.on_value = on_value
+        self._rows = set()
+        self.present = set()
+
+    @staticmethod
+    def _uid(pair, group):
+        serial = next((d.get("serial_number") or "" for d in group
+                       if d.get("serial_number")), "")
+        name = next((d.get("product_string") or "" for d in group
+                     if d.get("product_string")), "")
+        return "%04X:%04X:%s" % (pair[0], pair[1], serial or name or "hid")
+
+    @staticmethod
+    def _describe(pair, group):
+        name = next((d.get("product_string") or "" for d in group
+                     if d.get("product_string")), "")
+        if not name:
+            name = "HID %04X:%04X" % pair
+        pages = {(d["usage_page"], d.get("usage")) for d in group}
+        if (0x01, 0x06) in pages:
+            kind = "kb"
+        elif (0x01, 0x02) in pages:
+            kind = "ms"
+        elif (0x01, 0x05) in pages:
+            kind = "gp"
+        else:
+            kind = "bat"
+        return name, kind
+
+    def _read(self, dev, fields, lengths):
+        inputs = [f for f in fields if f["kind"] == "in"]
+        if inputs:
+            try:
+                dev.set_nonblocking(True)
+            except Exception:
+                pass
+            deadline = time.monotonic() + self.READ_WINDOW
+            last = None
+            while time.monotonic() < deadline:
+                try:
+                    r = dev.read(64, 50)
+                except Exception:
+                    break
+                if not r:
+                    continue
+                for f in inputs:
+                    v = _field_value(r, f)
+                    if v is None:
+                        continue
+                    pct = _field_percent(f, v)
+                    if pct is not None:
+                        last = pct
+            if last is not None:
+                return last
+
+        for f in fields:
+            if f["kind"] != "feat":
+                continue
+            rid = f["rid"]
+            size = lengths.get((rid, "feat"), 0) + 1
+            try:
+                r = dev.get_feature_report(rid, max(2, size))
+            except Exception:
+                continue
+            v = _field_value(r, f)
+            if v is None:
+                continue
+            pct = _field_percent(f, v)
+            if pct is not None:
+                return pct
+        return None
+
+    def run(self):
+        while True:
+            seen = set()
+            try:
+                devs = hid.enumerate()
+            except Exception:
+                devs = []
+            groups = {}
+            for d in devs:
+                pair = (d["vendor_id"], d["product_id"])
+                if pair in _KNOWN_IDS:
+                    continue
+                groups.setdefault(pair, []).append(d)
+
+            for pair, group in groups.items():
+                uid = self._uid(pair, group)
+                if uid in seen:
+                    continue
+                dev = None
+                try:
+                    dev = hid.device()
+                    dev.open_path(group[0]["path"])
+                    fields, lengths = _parse_descriptor(
+                        dev.get_report_descriptor())
+                    bat = _battery_fields(fields)
+                    if not bat:
+                        dev.close()
+                        dev = None
+                        continue
+                except Exception:
+                    if dev is not None:
+                        try:
+                            dev.close()
+                        except Exception:
+                            pass
+                    continue
+
+                try:
+                    if uid not in self._rows:
+                        name, kind = self._describe(pair, group)
+                        self._rows.add(uid)
+                        self.present.add(uid)
+                        self.on_found(uid, name, kind)
+                    pct = self._read(dev, bat, lengths)
+                    if pct is not None:
+                        self.on_value(uid, pct)
+                    seen.add(uid)
+                finally:
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
+
+            for uid in list(self._rows - seen):
+                self._rows.discard(uid)
+                self.present.discard(uid)
+                self.on_lost(uid)
+
+            time.sleep(self.SCAN)
+
+
 # ---------------------------------------------------------------- GUI
 # как понять, что устройство ещё подключено (для скрытия строк)
 PRESENT = {
     "kb": lambda x: x["vendor_id"] == 0x3554
-                    and x["usage_page"] == 0xFF04,
+                    and x["product_id"] == 0xFA09,
     "ms": lambda x: x["vendor_id"] == 0x1D57
                     and x["product_id"] == 0xFA60
                     and x["usage_page"] == 0x000A,
@@ -478,6 +776,9 @@ class App(tk.Tk):
         self._gamepad.start()
         self._headset = HeadsetListener(self._set_headset)
         self._headset.start()
+        self._generic = GenericBattery(
+            self._generic_found, self._generic_lost, self._generic_value)
+        self._generic.start()
         self._poll_keyboard()
         self.update_idletasks()
         self._check_presence()
@@ -526,35 +827,73 @@ class App(tk.Tk):
                 ("ms", "🖱", "Attack Shark X11"),
                 ("gp", "🎮", "Wireless Controller"),
                 ("hs", "🎧", "Razer Barracuda X 2.4")):
-            row = ttk.Frame(self)
-            row.pack(fill="x", padx=14, pady=3)
-            photo = self._icons.get(key)
-            if photo is None:
-                try:
-                    photo = tk.PhotoImage(file=os.path.join(ICON_DIR, key + ".png"))
-                except Exception:
-                    photo = None
-                self._icons[key] = photo
-            if photo is not None:
-                ttk.Label(row, image=photo).pack(side="left", padx=(0, 10))
-            else:
-                ttk.Label(row, text=icon,
-                          font=("Segoe UI Emoji", 14)).pack(side="left", padx=(0, 10))
-            ttk.Label(row, text=name, width=22, anchor="w",
-                      font=("Segoe UI", 10)).pack(side="left")
-            bar = ttk.Progressbar(row, length=124, maximum=100,
-                                  style="Green.Horizontal.TProgressbar")
-            bar.pack(side="left", padx=6)
-            lbl = ttk.Label(row, text="…", width=7, anchor="w",
-                            style="Pct.TLabel", font=("Segoe UI", 11, "bold"))
-            lbl.pack(side="left")
-            self.rows[key] = (bar, lbl)
-            self.row_frames[key] = row
+            self._make_row(key, key, icon, name)
 
         self._spacer = ttk.Frame(self, height=10)
         self._spacer.pack(fill="x")
 
+    def _icon(self, kind):
+        if kind in self._icons:
+            return self._icons[kind]
+        try:
+            photo = tk.PhotoImage(file=os.path.join(ICON_DIR, kind + ".png"))
+        except Exception:
+            photo = None
+        self._icons[kind] = photo
+        return photo
+
+    def _make_row(self, key, icon_kind, icon_text, name, before=None):
+        row = ttk.Frame(self)
+        if before is None:
+            row.pack(fill="x", padx=14, pady=3)
+        else:
+            row.pack(fill="x", padx=14, pady=3, before=before)
+        photo = self._icon(icon_kind)
+        if photo is not None:
+            ttk.Label(row, image=photo).pack(side="left", padx=(0, 10))
+        else:
+            ttk.Label(row, text=icon_text,
+                      font=("Segoe UI Emoji", 14)).pack(side="left", padx=(0, 10))
+        if len(name) > 22:
+            name = name[:21] + "…"
+        ttk.Label(row, text=name, width=22, anchor="w",
+                  font=("Segoe UI", 10)).pack(side="left")
+        bar = ttk.Progressbar(row, length=124, maximum=100,
+                              style="Green.Horizontal.TProgressbar")
+        bar.pack(side="left", padx=6)
+        lbl = ttk.Label(row, text="…", width=7, anchor="w",
+                        style="Pct.TLabel", font=("Segoe UI", 11, "bold"))
+        lbl.pack(side="left")
+        self.rows[key] = (bar, lbl)
+        self.row_frames[key] = row
+        return row
+
+    # -- универсальные устройства (найдены по стандартному HID-полю) -----
+    def _generic_found(self, uid, name, kind):
+        self.after(0, self._add_generic_row, uid, name, kind)
+
+    def _generic_lost(self, uid):
+        self.after(0, self._hide_generic_row, uid)
+
+    def _generic_value(self, uid, pct):
+        self.after(0, self._set, uid, pct)
+
+    def _add_generic_row(self, uid, name, kind):
+        if uid in self.rows:
+            frame = self.row_frames[uid]
+            if not frame.winfo_ismapped():
+                frame.pack(fill="x", padx=14, pady=3, before=self._spacer)
+            return
+        self._make_row(uid, kind, "🔋", name, before=self._spacer)
+
+    def _hide_generic_row(self, uid):
+        frame = self.row_frames.get(uid)
+        if frame is not None and frame.winfo_ismapped():
+            frame.pack_forget()
+
     def _set(self, key, pct):
+        if key not in self.rows:
+            return
         bar, lbl = self.rows[key]
         if pct is None:
             lbl.config(text="нет связи")
