@@ -10,6 +10,7 @@ Battery Monitor — заряд периферии в одном окне.
 Обновление каждые 5 секунд.
 """
 import binascii
+import json
 import os
 import sys
 import threading
@@ -36,6 +37,32 @@ REFRESH_SEC = 5
 _BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(_BASE, "battery_monitor.ico")
 ICON_DIR = os.path.join(_BASE, "icons")
+SETTINGS_DIR = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"), "BatteryMonitor")
+SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings.json")
+
+
+def load_settings():
+    """Настройки приложения (сейчас — список устройств без уведомлений)."""
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_settings(data):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except Exception:
+        pass
 
 
 def find(pred):
@@ -781,6 +808,11 @@ class App(tk.Tk):
         self._last_pct = {}
         self._toasts = []
         self._tray = None
+        self._bells = {}
+        self._settings = load_settings()
+        muted = self._settings.get("muted")
+        self._muted = set(m for m in muted if isinstance(m, str)) \
+            if isinstance(muted, list) else set()
         self._style()
         try:
             self.iconbitmap(ICON_PATH)
@@ -947,9 +979,47 @@ class App(tk.Tk):
         lbl = ttk.Label(row, text="…", width=7, anchor="w",
                         style="Pct.TLabel", font=("Segoe UI", 11, "bold"))
         lbl.pack(side="left")
+        bell = tk.Label(row, bg=BG, cursor="hand2")
+        bell.pack(side="left", padx=(2, 0))
+        bell.bind("<Button-1>", lambda e, k=key: self._toggle_mute(k))
+        self._bells[key] = bell
+        self._render_bell(key)
         self.rows[key] = (bar, lbl)
         self.row_frames[key] = row
         return row
+
+    # -- уведомления по устройствам -------------------------------------
+    def _render_bell(self, key):
+        bell = self._bells.get(key)
+        if bell is None:
+            return
+        off = key in self._muted
+        photo = self._icon("bell_off" if off else "bell_on")
+        if photo is not None:
+            bell.configure(image=photo, text="")
+            bell._img = photo
+        else:
+            bell.configure(text="🔕" if off else "🔔",
+                           fg=GREEN_DIM if off else GREEN,
+                           font=("Segoe UI Emoji", 11))
+
+    def _toggle_mute(self, key):
+        if key in self._muted:
+            self._muted.discard(key)
+            # при включении уведомлений заново проверяем текущий заряд
+            self._warned.pop(key, None)
+            self._last_pct.pop(key, None)
+        else:
+            self._muted.add(key)
+            self._drop_toasts(key)
+        self._render_bell(key)
+        self._settings["muted"] = sorted(self._muted)
+        save_settings(self._settings)
+
+    def _drop_toasts(self, key):
+        for win in [w for w in self._toasts
+                    if getattr(w, "_bm_key", None) == key]:
+            self._close_toast(win)
 
     # -- универсальные устройства (найдены по стандартному HID-полю) -----
     def _generic_found(self, uid, name, kind):
@@ -1017,6 +1087,8 @@ class App(tk.Tk):
                 break
 
     def _notify_low(self, key, pct, level):
+        if key in self._muted:
+            return
         if threading.current_thread() is threading.main_thread():
             self._show_toast(key, pct, level)
         else:
@@ -1034,6 +1106,7 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.withdraw()
         win.overrideredirect(True)
+        win._bm_key = key
         try:
             win.attributes("-topmost", True)
             win.attributes("-alpha", 0.97)
